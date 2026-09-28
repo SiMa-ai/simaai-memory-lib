@@ -97,12 +97,44 @@ simaai_memory_t **simaai_memory_alloc_segments_flags(uint32_t *segments,
  *
  * @param phys_addr Physical address of buffer to attach.
  * @return Allocated memory chunk context that can later be successfully
- *         passed to simaai_memory_* functions or NULL in case of failure.
+ *         passed to simaai_memory_* functions and destroyed with
+ *         simaai_memory_detach(), or NULL in case of failure.
  */
 simaai_memory_t *simaai_memory_attach(uint64_t phys_addr);
 
 /**
+ * @brief Export a SiMaAI memory allocation as a DMA-BUF file descriptor.
+ *
+ * The caller owns the returned descriptor and must close it. Exporting does
+ * not transfer ownership of the memory context or its physical allocation;
+ * the context must remain valid while this function executes and must still be
+ * released with simaai_memory_free(), simaai_memory_free_segments(), or
+ * simaai_memory_detach(), as appropriate.
+ *
+ * @param memory The memory allocation or segment to export.
+ * @param flags Descriptor flags: 0 or O_CLOEXEC.
+ * @return A non-negative DMA-BUF file descriptor, or -1 with errno set.
+ */
+int simaai_memory_export_dmabuf_fd(simaai_memory_t *memory, uint32_t flags);
+
+/**
+ * @brief Destroy an attached memory context.
+ *
+ * Releases the retained VMA and local context without releasing the physical
+ * allocation owned by the original allocator. Concurrent use of the context
+ * is invalid.
+ *
+ * @param memory Context returned by simaai_memory_attach().
+ * @return None.
+ */
+void simaai_memory_detach(simaai_memory_t *memory);
+
+/**
  * @brief Free the previously allocated memory chunk.
+ *
+ * Releases the retained VMA and physical allocation. Concurrent use of the
+ * context is invalid. A VMA cleanup failure does not preserve the context or
+ * physical allocation.
  *
  * @param memory The context of the memory chunk to be freed.
  * @return None.
@@ -111,6 +143,10 @@ void simaai_memory_free(simaai_memory_t *memory);
 
 /**
  * @brief Free the previously allocated memory segments.
+ *
+ * Releases each retained VMA and physical allocation. Concurrent use of any
+ * context is invalid. A VMA cleanup failure does not preserve the contexts or
+ * physical allocations.
  *
  * @param segments array of segments to be freed
  * @param num_of_segments size of the segment array
@@ -121,6 +157,10 @@ void simaai_memory_free_segments(simaai_memory_t **segments, unsigned int num_of
 /**
  * @brief Map the previously allocated memory chunk.
  *
+ * Repeated or concurrent calls reuse one VMA per context. Every successful
+ * call must be matched by simaai_memory_unmap(). Reference-count overflow
+ * returns NULL and sets errno to EOVERFLOW.
+ *
  * @param memory The memory chunk context.
  * @return A starting virtual address of memory chunk,
  *         or NULL in case of failure.
@@ -128,7 +168,10 @@ void simaai_memory_free_segments(simaai_memory_t **segments, unsigned int num_of
 void *simaai_memory_map(simaai_memory_t *memory);
 
 /**
- * @brief Unmap the previously allocated and mapped memory chunk.
+ * @brief Release one reference to the mapped memory chunk.
+ *
+ * The final matching call releases the VMA. Calls made after the mapping has
+ * already been released have no effect.
  *
  * @param memory The memory chunk context.
  * @return None.
@@ -138,6 +181,9 @@ void simaai_memory_unmap(simaai_memory_t *memory);
 /**
  * @brief Get the virtual address of the previously allocated
  *        and mapped memory chunk.
+ *
+ * Returns a non-owning address and does not retain the mapping. The address is
+ * valid only while at least one successful map call remains unmatched.
  *
  * @param memory The memory chunk context.
  * @return A memory chunk starting virtual address.

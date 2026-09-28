@@ -4,35 +4,82 @@
  */
 
 #include "simaai_memory.h"
+#include "simaai_memory_cache.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/simaai/simaai_memory_ioctl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define SIMAAI_ALLOCATOR	"/dev/simaai-mem"
-#define SIMAAI_CACHE_LINE_SIZE	(64)
+#ifndef SIMAAI_IOC_MEM_EXPORT_DMABUF
+#error "SiMaAI DMA-BUF export UAPI is required"
+#endif
 
+#define SIMAAI_ALLOCATOR	"/dev/simaai-mem"
 struct simaai_memory_t {
         /* Virtual address of memory chunk */
         void *vaddr;
         /* Size of memory chunk */
         unsigned int size;
+        /* Outstanding simaai_memory_map() calls */
+        unsigned int map_count;
         /* Physical address of the memory chunk */
         uint64_t phys_addr;
         /* Bus address of the memory chunk */
         uint64_t bus_addr;
         /* Target allocation hardware */
         uint64_t target;
-        /* indicates offset from parent segment */
+        /* Distance from the mapping base to this segment. */
         uint64_t offset;
 };
 
+/* map_count occupies existing padding, preserving the 48-byte LP64 layout. */
+_Static_assert(sizeof(struct simaai_memory_t) == 48,
+	       "simaai_memory_t requires the 48-byte LP64 ABI");
+_Static_assert(offsetof(struct simaai_memory_t, vaddr) == 0,
+	       "simaai_memory_t.vaddr ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, size) == 8,
+	       "simaai_memory_t.size ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, map_count) == 12,
+	       "simaai_memory_t.map_count ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, phys_addr) == 16,
+	       "simaai_memory_t.phys_addr ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, bus_addr) == 24,
+	       "simaai_memory_t.bus_addr ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, target) == 32,
+	       "simaai_memory_t.target ABI offset changed");
+_Static_assert(offsetof(struct simaai_memory_t, offset) == 40,
+	       "simaai_memory_t.offset ABI offset changed");
+
 static int fd = -1;
+
+/* Serialize all transitions of the per-context mapping state. */
+static pthread_mutex_t map_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Preserve mapping state when munmap() fails. */
+static int unmap_locked(simaai_memory_t *memory)
+{
+	if (!memory->vaddr) {
+		memory->map_count = 0;
+		return 0;
+	}
+
+	/* Match mmap's base and length, including the offset prefix. */
+	if (munmap((uint8_t *)memory->vaddr - memory->offset,
+		   memory->size + memory->offset) < 0)
+		return -1;
+
+	memory->vaddr = NULL;
+	memory->map_count = 0;
+	return 0;
+}
 
 simaai_memory_t *simaai_memory_alloc_flags(unsigned int size, int target, int flags)
 {
@@ -77,60 +124,55 @@ simaai_memory_t *simaai_memory_alloc(unsigned int size, int target)
 	return simaai_memory_alloc_flags(size, target, SIMAAI_MEM_FLAG_DEFAULT);
 }
 
-static void free_segment_memory(struct simaai_memory_t **segments_memory, unsigned int last_index)
+static void free_segment_contexts(struct simaai_memory_t **segments_memory,
+		unsigned int num_of_segments)
 {
-	unsigned int iter = 0;
-	for(iter = 0; iter < last_index; iter++)
+	unsigned int iter;
+
+	for (iter = 0; iter < num_of_segments; iter++)
 		free(segments_memory[iter]);
 }
 
 simaai_memory_t **simaai_memory_alloc_segments_flags(uint32_t *segments, uint32_t num_of_segments,
 		int target, int flags)
 {
-
 	simaai_memory_t **segments_memory;
 	simaai_memory_t *memory;
 	struct simaai_alloc_args alloc_args = {0};
-	int ret;
-	unsigned int iter = 0;
+	unsigned int iter;
+	int saved_errno;
 
 	if (num_of_segments > MAX_SEGMENTS)
 		return NULL;
 
-	segments_memory = (simaai_memory_t **)calloc(num_of_segments, sizeof(simaai_memory_t *));
+	segments_memory = calloc(num_of_segments, sizeof(*segments_memory));
 	if (!segments_memory)
 		return NULL;
 
-	if(fd < 0)
+	/* Allocate contexts first so a later failure cannot strand driver memory. */
+	for (iter = 0; iter < num_of_segments; iter++) {
+		segments_memory[iter] = calloc(1, sizeof(**segments_memory));
+		if (!segments_memory[iter])
+			goto err;
+	}
+
+	if (fd < 0)
 		fd = open(SIMAAI_ALLOCATOR, O_RDWR | O_SYNC);
 
-	if (fd < 0) {
-		free(segments_memory);
-		return NULL;
-	}
+	if (fd < 0)
+		goto err;
 
 	alloc_args.num_of_segments = num_of_segments;
 	alloc_args.flags = flags;
 	alloc_args.target = target;
-	for (iter  = 0; iter < num_of_segments; iter++)
+	for (iter = 0; iter < num_of_segments; iter++)
 		alloc_args.size[iter] = segments[iter];
 
-	ret = ioctl(fd, SIMAAI_IOC_MEM_ALLOC_COHERENT, &alloc_args);
-	if (ret < 0) {
-		free(segments_memory);
-		return NULL;
-	}
+	if (ioctl(fd, SIMAAI_IOC_MEM_ALLOC_COHERENT, &alloc_args) < 0)
+		goto err;
 
 	for (iter = 0; iter < num_of_segments; iter++) {
-
-		memory = calloc(1, sizeof(*memory));
-		if (!memory) {
-			free_segment_memory(segments_memory, iter);
-			free(segments_memory);
-			return NULL;
-		}
-
-		segments_memory[iter] = memory;
+		memory = segments_memory[iter];
 		memory->target = target;
 		memory->offset = alloc_args.offset[iter];
 		memory->size = alloc_args.size[iter];
@@ -139,6 +181,14 @@ simaai_memory_t **simaai_memory_alloc_segments_flags(uint32_t *segments, uint32_
 	}
 
 	return segments_memory;
+
+err:
+	/* Preserve the original error across userspace cleanup. */
+	saved_errno = errno;
+	free_segment_contexts(segments_memory, num_of_segments);
+	free(segments_memory);
+	errno = saved_errno;
+	return NULL;
 }
 
 simaai_memory_t **simaai_memory_alloc_segments(uint32_t *segments, uint32_t num_of_segments, int target)
@@ -177,6 +227,46 @@ simaai_memory_t *simaai_memory_attach(uint64_t phys_addr)
 	return memory;
 }
 
+int simaai_memory_export_dmabuf_fd(simaai_memory_t *memory, uint32_t flags)
+{
+	struct simaai_export_dmabuf_args args = {0};
+
+	if (!memory || (flags & ~(uint32_t)O_CLOEXEC)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	if (fd < 0)
+		fd = open(SIMAAI_ALLOCATOR, O_RDWR | O_SYNC);
+	if (fd < 0)
+		return -1;
+
+	args.phys_addr = memory->phys_addr;
+	args.flags = flags;
+	args.fd = -1;
+	args.size = memory->size;
+	args.bus_addr = memory->bus_addr;
+
+	if (ioctl(fd, SIMAAI_IOC_MEM_EXPORT_DMABUF, &args) < 0)
+		return -1;
+	if (args.fd < 0) {
+		errno = EIO;
+		return -1;
+	}
+
+	return args.fd;
+}
+
+void simaai_memory_detach(simaai_memory_t *memory)
+{
+	assert(memory);
+
+	pthread_mutex_lock(&map_mutex);
+	(void)unmap_locked(memory);
+	pthread_mutex_unlock(&map_mutex);
+	free(memory);
+}
+
 void simaai_memory_free(simaai_memory_t *memory)
 {
 	struct simaai_free_args free_args = {0};
@@ -190,8 +280,10 @@ void simaai_memory_free(simaai_memory_t *memory)
 		return;
 	}
 
-	if (memory->vaddr)
-		munmap(memory->vaddr - memory->offset, memory->size);
+	pthread_mutex_lock(&map_mutex);
+	(void)unmap_locked(memory);
+	pthread_mutex_unlock(&map_mutex);
+
 	free_args.num_of_segments = 1;
 	free_args.phys_addr[0] = memory->phys_addr;
 	ioctl(fd, SIMAAI_IOC_MEM_FREE, &free_args);
@@ -213,13 +305,15 @@ void simaai_memory_free_segments(simaai_memory_t **segments, unsigned int num_of
 	}
 
 	free_args.num_of_segments = num_of_segments;
+	pthread_mutex_lock(&map_mutex);
 	for (iter = 0; iter < num_of_segments; iter++) {
-
 		assert(segments[iter]);
-		if (segments[iter]->vaddr)
-			munmap(segments[iter]->vaddr - segments[iter]->offset, segments[iter]->size);
-		free_args.phys_addr[iter] = segments[iter]->phys_addr;
+		(void)unmap_locked(segments[iter]);
+	}
+	pthread_mutex_unlock(&map_mutex);
 
+	for (iter = 0; iter < num_of_segments; iter++) {
+		free_args.phys_addr[iter] = segments[iter]->phys_addr;
 		free(segments[iter]);
 	}
 
@@ -229,34 +323,65 @@ void simaai_memory_free_segments(simaai_memory_t **segments, unsigned int num_of
 
 void *simaai_memory_map(simaai_memory_t *memory)
 {
+	void *base;
+	void *vaddr;
+
 	assert(memory);
+	pthread_mutex_lock(&map_mutex);
+
+	if (memory->vaddr) {
+		if (memory->map_count == UINT_MAX) {
+			errno = EOVERFLOW;
+			pthread_mutex_unlock(&map_mutex);
+			return NULL;
+		}
+
+		/* Reuse the existing VMA and retain it for this map call. */
+		memory->map_count++;
+		vaddr = memory->vaddr;
+		pthread_mutex_unlock(&map_mutex);
+		return vaddr;
+	}
 
 	if(fd < 0)
 		fd = open(SIMAAI_ALLOCATOR, O_RDWR | O_SYNC);
 
 	if (fd < 0) {
+		pthread_mutex_unlock(&map_mutex);
 		return NULL;
 	}
 
-	void *vaddr = mmap(NULL, (memory->size + memory->offset), PROT_READ | PROT_WRITE,
-			   MAP_SHARED, fd, (memory->phys_addr - memory->offset));
+	/* Map the offset prefix but return the segment address. */
+	base = mmap(NULL, memory->size + memory->offset, PROT_READ | PROT_WRITE,
+		    MAP_SHARED, fd, memory->phys_addr - memory->offset);
+	if (base == MAP_FAILED) {
+		pthread_mutex_unlock(&map_mutex);
+		return NULL;
+	}
 
-	if (vaddr == MAP_FAILED)
-		vaddr = NULL;
-	else
-		memory->vaddr = (uint64_t)vaddr + memory->offset;
-
-	return memory->vaddr;
+	memory->vaddr = (uint8_t *)base + memory->offset;
+	memory->map_count = 1;
+	vaddr = memory->vaddr;
+	pthread_mutex_unlock(&map_mutex);
+	return vaddr;
 }
 
 void simaai_memory_unmap(simaai_memory_t *memory)
 {
 	assert(memory);
+	pthread_mutex_lock(&map_mutex);
 
-	if (memory->vaddr) {
-		munmap(memory->vaddr - memory->offset, memory->size + memory->offset);
-		memory->vaddr = NULL;
+	if (memory->map_count == 0) {
+		pthread_mutex_unlock(&map_mutex);
+		return;
 	}
+
+	if (memory->map_count > 1)
+		memory->map_count--;
+	else
+		unmap_locked(memory);
+
+	pthread_mutex_unlock(&map_mutex);
 }
 
 void *simaai_memory_get_virt(simaai_memory_t *memory)
@@ -297,22 +422,26 @@ uint32_t simaai_memory_get_target(simaai_memory_t *memory)
 	return memory->target;
 }
 
-static void simaai_memory_exec_op_cvac(uint64_t start, uint64_t size)
+static void simaai_memory_exec_op_cvac(uintptr_t first, uintptr_t last)
 {
-	uint64_t i;
+	uintptr_t address;
 
-	for (i = start; i < (start + size); i += SIMAAI_CACHE_LINE_SIZE) {
-		__asm__ __volatile__("dc cvac, %0\n\t" : : "r" (i) :"memory");
+	for (address = first; ; address += SIMAAI_CACHE_LINE_SIZE) {
+		__asm__ __volatile__("dc cvac, %0\n\t" : : "r" (address) :"memory");
+		if (address == last)
+			break;
 	}
 	__asm__ __volatile__("dsb st\n\t" : : :"memory");
 }
 
-static void simaai_memory_exec_op_civac(uint64_t start, uint64_t size)
+static void simaai_memory_exec_op_civac(uintptr_t first, uintptr_t last)
 {
-	uint64_t i;
+	uintptr_t address;
 
-	for (i = start; i < (start + size); i += SIMAAI_CACHE_LINE_SIZE) {
-		__asm__ __volatile__("dc civac, %0\n\t" : : "r" (i) :"memory");
+	for (address = first; ; address += SIMAAI_CACHE_LINE_SIZE) {
+		__asm__ __volatile__("dc civac, %0\n\t" : : "r" (address) :"memory");
+		if (address == last)
+			break;
 	}
 	__asm__ __volatile__("dsb sy\n\t" : : :"memory");
 }
@@ -320,20 +449,20 @@ static void simaai_memory_exec_op_civac(uint64_t start, uint64_t size)
 static void simaai_memory_op_cache(simaai_memory_t *memory,
 		unsigned int offset, unsigned int size, const char op)
 {
+	struct simaai_cache_range range;
+
 	assert(memory);
 	if (!memory->vaddr)
 		return;
 
-	if (size == 0)
-		size = memory->size;
-
-	if ((offset + size) > memory->size)
-		size = memory->size - offset;
+	if (!simaai_cache_range_init(&range, (uintptr_t)memory->vaddr,
+			memory->size, offset, size))
+		return;
 
 	if (op == 'c')
-		simaai_memory_exec_op_cvac((uint64_t)(memory->vaddr) + offset, size);
+		simaai_memory_exec_op_cvac(range.first_line, range.last_line);
 	else if (op == 'i')
-		simaai_memory_exec_op_civac((uint64_t)(memory->vaddr) + offset, size);
+		simaai_memory_exec_op_civac(range.first_line, range.last_line);
 }
 
 void simaai_memory_flush_cache(simaai_memory_t *memory)

@@ -232,8 +232,8 @@ static void verify_memory_wrapper(simaai_memory_t *mem_out, const struct args *a
 	fprintf(stdout, "Unmap input memory\n");
 	simaai_memory_unmap(mem_in);
 
-	fprintf(stdout, "Free input and output memory\n");
-	simaai_memory_free(mem_in);
+	fprintf(stdout, "Detach input memory\n");
+	simaai_memory_detach(mem_in);
 	free(data);
 }
 
